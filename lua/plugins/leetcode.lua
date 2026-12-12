@@ -146,6 +146,133 @@ local function demote_trailing_doc_comment(bufnr)
   return true
 end
 
+-- image.nvim deletes and re-sends every image whenever any window opens
+-- (completion menu, which-key, notifications, popups), so the description
+-- images flicker while you type. Only redraw images in windows that resized.
+local function steady_images()
+  local ok, image = pcall(require, "image")
+  local ok_au, autocmds = pcall(vim.api.nvim_get_autocmds, { group = "image.nvim", event = "WinNew" })
+  if not (ok and ok_au) then
+    return
+  end
+  for _, au in ipairs(autocmds) do
+    if au.pattern == "*" then
+      vim.api.nvim_del_autocmd(au.id) -- removes its WinResized twin as well
+    end
+  end
+
+  local group = vim.api.nvim_create_augroup("leetcode_images", { clear = true })
+  vim.api.nvim_create_autocmd("WinResized", {
+    group = group,
+    callback = function()
+      local resized = {}
+      for _, win in ipairs(vim.v.event.windows) do
+        resized[win] = true
+      end
+      vim.schedule(function()
+        for _, img in ipairs(image.get_images()) do
+          if resized[img.window] and vim.api.nvim_win_is_valid(img.window) then
+            img:render()
+          end
+        end
+      end)
+    end,
+  })
+  -- bring back images hidden under a float (window_overlap_clear_enabled) as soon
+  -- as it closes; closing a float alone does not make image.nvim look again
+  vim.api.nvim_create_autocmd("WinClosed", {
+    group = group,
+    callback = function()
+      vim.schedule(function()
+        for _, img in ipairs(image.get_images()) do
+          if not img.is_rendered and img.window and vim.api.nvim_win_is_valid(img.window) then
+            img:render()
+          end
+        end
+      end)
+    end,
+  })
+  -- the terminal itself resized: send everything again
+  vim.api.nvim_create_autocmd("VimResized", {
+    group = group,
+    callback = function()
+      vim.schedule(function()
+        for _, img in ipairs(image.get_images()) do
+          if img.window and vim.api.nvim_win_is_valid(img.window) then
+            img.global_state.backend.clear(img.id, true)
+            img:render()
+          end
+        end
+      end)
+    end,
+  })
+end
+
+-- leetcode.nvim prints images as `[img](url)` lines and draws the picture
+-- below. Hide that link line, and redraw the image after every description
+-- redraw: a redraw wipes image.nvim's spacer lines, and leetcode.nvim only
+-- clears the image then, so it vanished or ended up on top of the text.
+local image_links = vim.api.nvim_create_namespace("leetcode_image_links")
+
+local function inline_description_images()
+  local Description = require("leetcode-ui.split.description")
+  if Description._inline_images then
+    return
+  end
+  Description._inline_images = true
+
+  local config = require("leetcode.config")
+  local ok, image_api = pcall(require, "image")
+
+  function Description:draw_imgs()
+    local bufnr, winid = self.bufnr, self.winid
+    if not (ok and config.user.image_support and bufnr and vim.api.nvim_buf_is_valid(bufnr)) then
+      return
+    end
+    if not (winid and vim.api.nvim_win_is_valid(winid)) then
+      return
+    end
+    vim.wo[winid].conceallevel = 3
+    vim.wo[winid].concealcursor = "nvic"
+    vim.api.nvim_buf_clear_namespace(bufnr, image_links, 0, -1)
+
+    self.image_rows = self.image_rows or {}
+    for row, line in ipairs(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)) do
+      -- an <img> tag always gets a line of its own
+      local indent, link = line:match("^(%s*)%[[^%]]*%]%((https?://[^%s)]+)%)%s*$")
+      if link then
+        vim.api.nvim_buf_set_extmark(bufnr, image_links, row - 1, #indent, { end_col = #line, conceal = "" })
+        self.image_rows[link] = row - 1
+
+        local img = self.images[link]
+        if not img then
+          self.images[link] = {} -- downloading
+          image_api.from_url(link, { buffer = bufnr, window = winid, with_virtual_padding = true }, function(image)
+            if image then
+              self.images[link] = image
+              image:render({ y = self.image_rows[link] })
+            end
+          end)
+        elseif img.render then
+          img:clear(true) -- drops its stale spacer lines
+          img.window = winid
+          img:render({ y = row - 1 })
+        end
+      end
+    end
+  end
+
+  -- `:Leet desc` hides the panel; showing it again opens a new window
+  local show = Description.show
+  function Description:show()
+    local reopened = self._.mounted and not self.visible
+    show(self)
+    if reopened then
+      self:draw_imgs()
+    end
+  end
+end
+
 return {
   {
     "kawre/leetcode.nvim",
@@ -162,6 +289,9 @@ return {
         opts = {
           backend = "kitty",
           processor = "magick_cli",
+          -- hide images while a float (hints, console, pickers) covers their window,
+          -- otherwise the terminal draws them on top of it
+          window_overlap_clear_enabled = true,
           -- only used by leetcode.nvim; markdown rendering is left to markview
           integrations = {
             markdown = { enabled = false },
@@ -213,7 +343,7 @@ return {
         },
       },
       hooks = {
-        ["enter"] = { use_lang_dirs },
+        ["enter"] = { use_lang_dirs, inline_description_images },
         ["question_enter"] = {
           function(question)
             if question.lang ~= "rust" and question.lang ~= "c" then
@@ -276,6 +406,7 @@ path = "%s"
       -- leetcode.nvim only creates the last component of storage.home
       vim.fn.mkdir(opts.storage.home, "p")
       require("leetcode").setup(opts)
+      steady_images()
 
       local langs = vim.tbl_keys(lang_dirs)
       table.sort(langs, function(a, b)
