@@ -273,6 +273,39 @@ local function inline_description_images()
   end
 end
 
+-- leetcode.nvim's progress notifications ("updating problemlist cache…") never
+-- expire on their own; they wait for the request to report back. When curl
+-- fails, hangs or returns something that is not JSON it never does, and every
+-- later attempt adds another stuck notification. Give up on a spinner that
+-- made no progress for a while.
+local spinner_patience = 30 * 1000
+
+local function watch_spinners()
+  local Spinner = require("leetcode.logger.spinner")
+  local start, soft_update = Spinner.start, Spinner.soft_update
+
+  local function watch(spinner)
+    spinner._beat = (spinner._beat or 0) + 1
+    local beat = spinner._beat
+    vim.defer_fn(function()
+      if not spinner._closed and spinner._beat == beat then
+        spinner:error(("%s: no response"):format(spinner.msg))
+      end
+    end, spinner_patience)
+  end
+
+  function Spinner:start(...)
+    local spinner = start(self, ...)
+    watch(spinner)
+    return spinner
+  end
+
+  function Spinner:soft_update(...)
+    soft_update(self, ...)
+    watch(self)
+  end
+end
+
 return {
   {
     "kawre/leetcode.nvim",
@@ -407,6 +440,7 @@ path = "%s"
       vim.fn.mkdir(opts.storage.home, "p")
       require("leetcode").setup(opts)
       steady_images()
+      watch_spinners()
 
       local langs = vim.tbl_keys(lang_dirs)
       table.sort(langs, function(a, b)
